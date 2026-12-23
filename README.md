@@ -1,113 +1,137 @@
 # quant-swarm
 
-120 named quant agents across 20 categories, each with a different thesis, all
-scoring the same universe of real tickers, feeding one allocator that returns a
-single book.
-
-No paid data, no API key, no card: prices come from Yahoo's public chart endpoint.
+100 quant agents on LangGraph: each a distinct specialism, wired as a real graph
+with a supervisor, an allocator, shared state, checkpointing, a tool layer the
+reasoning agents call, and per-agent logging. Free data, free model, no key needed
+for the prices.
 
 ```
 $ python -m quant run
-120 agents x 26 tickers = 3119 signals in 28.4s
-decisions: {'LONG': 6, 'NEUTRAL': 15, 'SHORT': 5}  book: 6 positions, gross 0.723
-walk-forward: 10 periods, hit rate 50%, mean excess -0.24% vs SPY
+agents: 100 (10 used the model)
+data:   26 tickers, 13476 bars
+signals: 2600 in 50.3s
+tool calls: 13 from 10 agents {'get_news': 2, 'compute_indicator': 3,
+             'get_macro_series': 5, 'run_backtest': 2, 'fetch_prices': 1}
+decisions: {'LONG': 6, 'NEUTRAL': 15, 'SHORT': 5}  book: 6 positions, gross 0.793
+walk-forward: 8 periods, hit rate 38%, mean excess -0.98%
 ```
 
-## The roster: 120 agents, 20 categories
-
-| category | agents | what they argue |
-|---|---|---|
-| momentum | 6 | 12-1, 6m, 3m, 1m, risk-adjusted momentum, 52-week high proximity |
-| mean_reversion | 6 | 20d z-score, RSI-14, RSI-2, Bollinger stretch, 5-day reversal, gap fill |
-| volatility | 6 | realised vol, vol expansion, ATR%, vol-of-vol, EWMA regime, downside deviation |
-| options_proxy | 6 | IV term-structure proxy, skew proxy, gamma-squeeze proxy, vol carry, tail premium, vol mean reversion |
-| stat_arb | 6 | beta-adjusted residual, correlation breakdown, cross-sectional z, peer-spread, dispersion, lead-lag |
-| factor | 6 | value proxy, quality proxy, size proxy, low-vol, momentum blend, income proxy |
-| risk | 6 | max drawdown, VaR95, CVaR95, ulcer index, beta, Sharpe |
-| sizing | 6 | Kelly, 15% vol targeting, risk parity, drawdown governor, conviction scaling, liquidity cap |
-| portfolio | 6 | inverse-vol weight, diversification, risk-budget fit, turnover penalty, correlation cluster, tail contribution |
-| execution | 6 | ADV, slippage, gap risk, volume trend, range cost, stale-price check |
-| event_driven | 6 | post-gap drift, event-window vol, momentum ignition, breakout, flow proxy, drawdown recovery |
-| sentiment_proxy | 6 | OBV trend, volume-price divergence, dip-buying pressure, capitulation, news-shock, retail churn |
-| macro_rates | 6 | rate sensitivity, dollar headwind, curve proxy, risk-on rotation, gold hedge, oil cost shock |
-| crypto | 6 | BTC beta, cycle slope, weekend gaps, vol regime, stability, on-chain flow proxy |
-| commodities | 6 | gold trend, oil momentum, carry proxy, inflation basket, supply-shock vol, real-asset diversifier |
-| india_specific | 6 | NSE trend filter, FII flow proxy, rupee headwind, expiry pinning, midcap premium, domestic-demand proxy |
-| backtest_validation | 6 | deflated Sharpe, out-of-sample split, parameter sensitivity, lookahead check, survivorship check, sample adequacy |
-| data_quality | 6 | missing bars, zero-volume bars, outliers, split anomalies, price sanity, freshness |
-| regime | 6 | trend, volatility, correlation, breadth, drawdown, liquidity regimes |
-| supervisor | 6 | conviction aggregator, risk overlay, crowding, drawdown governor, liquidity gate, agreement bonus |
-
-Agents marked `proxy` in `quant/agents.py` use a price-based stand-in for data
-that is not free: implied vol, fundamentals, news sentiment, on-chain flows.
-They say so in their rationale text, and `python -m quant agents --verbose`
-prints the flag next to each one.
-
-## Architecture
+## The graph
 
 ```
-Yahoo chart API (free, no key)
-        │
-   quant/data.py        one cached series per ticker
-        │
-   quant/agents.py      120 agents, each a pure function over a Series
-        │                returns (score -1..1, confidence 0..1, rationale)
-   quant/supervisor.py  weighted aggregation -> Decision per ticker -> book
-        │                data-quality agents gate the score, they do not vote
-   quant/backtest.py    walk-forward: rank, buy top 3, measure next 21 days
-        │
-   runs/<id>/           report.json, signals.json, decisions.md, run.jsonl, cache/
+START
+  └─ load_data                    26 tickers from the Yahoo chart API, cached
+      └─ dispatch (Send x 100)    one LangGraph branch per agent, same superstep
+          └─ agent                each agent scores the whole universe
+              └─ supervisor       weighted aggregation -> one decision per ticker
+                  └─ risk_gate    drawdown and vol overlay cuts conviction
+                      └─ allocator  score x inverse-vol sizing, 25% cap, 80% gross
+                          └─ backtest   walk-forward, 8 rebalances of 21 days
+                              └─ report
 ```
 
-- **Score** = Σ(category weight × confidence × agent score) / Σ(category weight × confidence),
-  then multiplied by the mean data-quality score.
-- **Action**: LONG above +0.12, SHORT below -0.12, otherwise NEUTRAL.
-- **Book**: longs sized by score × inverse volatility, capped at 25% each, 80% gross.
-- **Walk-forward**: at each rebalance only bars up to that date are used; the top
-  three names are bought equal-weight and held 21 trading days.
+- **Shared state** (`quant/state.py`): one `SwarmState` typed dict. `signals`,
+  `logs` and `model_calls` use an additive reducer so 100 parallel branches can
+  write at once.
+- **Checkpointing**: `MemorySaver` keyed by `thread_id`, so every superstep is
+  recoverable; the CLI also writes the full state to `report.json`.
+- **Per-agent logging**: each branch appends one log row (agent, category,
+  tickers scored, whether it used the model, tool count, milliseconds). Tool
+  calls get their own rows (agent, tool, arguments, latency, ok).
+
+## The 100 agents, by category (5 each)
+
+| category | agents |
+|---|---|
+| momentum | 12-1 momentum, 6-month momentum, 3-month momentum, 1-month momentum, risk-adjusted momentum |
+| mean_reversion | 20-day z-score, RSI 14 reversal, RSI 2 exhaustion, Bollinger stretch, 5-day reversal |
+| volatility | realised vol 20d, vol expansion, ATR percentage, vol-of-vol, EWMA vol regime |
+| options_proxy | IV proxy: 30/90 vol ratio, skew proxy, gamma-squeeze proxy, vol carry proxy, tail-risk premium |
+| stat_arb | beta-adjusted residual, correlation breakdown, cross-sectional z, pairs spread vs peer median, dispersion regime |
+| factor | value proxy (long-term reversal), quality proxy (drawdown stability), size proxy (dollar volume), low-volatility factor, momentum factor blend |
+| risk | max drawdown 1y, VaR 95, CVaR 95, ulcer index, beta to market |
+| sizing | Kelly fraction, vol targeting 15%, risk parity contribution, drawdown governor, conviction scaling |
+| portfolio | inverse-vol weight, diversification score, risk-budget fit, turnover penalty, correlation cluster |
+| execution | ADV liquidity, slippage estimate, gap risk, volume trend, intraday range cost |
+| event_driven | post-gap drift, earnings-window volatility, momentum ignition, breakout after consolidation, index inclusion proxy |
+| sentiment_proxy | OBV trend, volume-price divergence, buy-the-dip pressure, capitulation check, news-shock proxy |
+| macro_rates | rate sensitivity, dollar headwind, yield-curve proxy, risk-on rotation, gold-inflation hedge |
+| crypto | BTC beta, halving-cycle proxy, weekend liquidity gap, crypto volatility regime, stablecoin-style stability |
+| commodities | gold trend, oil momentum, commodity carry proxy, inflation hedge basket, supply-shock vol |
+| india_specific | NSE trend filter, FII flow proxy, rupee headwind, expiry-week pinning, midcap risk premium |
+| backtest_validation | deflated Sharpe, out-of-sample split, parameter sensitivity, lookahead check, survivorship check |
+| data_quality | missing bars, zero-volume bars, outlier returns, split anomaly, price sanity |
+| regime | trend regime, volatility regime, correlation regime, breadth proxy, drawdown regime |
+| supervisor | conviction aggregator, risk overlay, crowding check, book drawdown governor, liquidity gate |
+
+`python -m quant agents --verbose` prints every agent with its thesis and flags.
+
+## Tools the agents actually call
+
+`quant/tools.py` exposes five tools in OpenAI function-calling form, and the
+reasoning agents call them through the graph:
+
+| tool | what it returns |
+|---|---|
+| `fetch_prices(ticker, range)` | bars, last close, period change from the free Yahoo chart API |
+| `compute_indicator(name, ticker)` | rsi14, sma50, sma200, vol60, maxdd1y, momentum6m, atr14, zscore20 |
+| `get_news(ticker, limit)` | recent headlines and points from Hacker News' free Algolia API |
+| `get_macro_series(series_id)` | us10y, dollar, gold, oil, nifty, vix, sp500 with 20d and 60d change |
+| `run_backtest(strategy, ticker)` | momentum or mean-reversion backtest: trades, Sharpe, hit rate |
+
+Every call is executed, timed and logged with agent, tool, arguments and
+latency, and the report counts them by name. On the run above: 13 calls from 10
+agents across all five tools.
+
+## Where the model is used, and where it is not
+
+- **Numeric signals: code only.** All 100 agents compute their score from the
+  bars in Python. That keeps the run fast and reproducible.
+- **Ten reasoning agents also call a model**: trend regime, drawdown regime, OBV
+  flow, capitulation, conviction aggregator, risk overlay, deflated Sharpe, NSE
+  trend, rate sensitivity, post-gap drift. Each one prefetches a tool result,
+  may call more tools, then returns a regime read plus small score adjustments
+  that are clamped to +/-0.3.
+- **The model** is any OpenAI-compatible endpoint. Default in `.env.local` here is
+  Gemini's free tier (`gemini-3.5-flash-lite`); set `SWARM_BASE_URL` /
+  `SWARM_MODEL` / `SWARM_API_KEY` to point at Groq, OpenCode or a local server.
+  The keyless fallback is Pollinations, which allows roughly one reply every 45
+  seconds from one network, so it is slow but free.
+- Responses are cached on disk (`runs/model-cache.json`), so a re-run costs
+  nothing; `scripts/warm_model.py` fills that cache one call at a time.
 
 ## Re-run it
 
 ```bash
-python -m quant agents --verbose     # the roster, with every thesis
-python -m quant doctor               # checks three tickers against Yahoo
-python -m quant run --universe default --out runs
+pip install -r requirements.txt      # langgraph
+python -m quant agents --verbose     # the roster
+python -m quant doctor               # checks Yahoo and the model endpoint
+python -m quant run --out runs       # the full run
 ```
 
-Python 3.10+, standard library only. No pip install, no key, no card.
+Outputs in `runs/<timestamp>-default/`:
 
-Optional flags: `--range 5y`, `--periods 20`, `--out <dir>`.
-
-Outputs land in `runs/<timestamp>-default/`:
-
-| file | what it holds |
+| file | contents |
 |---|---|
-| `decisions.md` | the book, the strongest signals, the walk-forward result |
-| `report.json` | every agent, every decision, every category score, timings |
-| `signals.json` | all 3,119 raw signals (agent, ticker, score, confidence, why) |
-| `run.jsonl` | one line per event, including per-ticker scoring |
-| `cache/` | the raw Yahoo payloads, so a re-run is instant and offline |
+| `decisions.md` | book, strongest signals, model and tool use, walk-forward |
+| `report.json` | every decision, agent, log row, tool call, model call, timing |
+| `signals.json` | all 2,600 raw signals |
+| `run.jsonl` | one line per node, agent, tool call and model call |
+| `cache/` | Yahoo payloads, so a re-run is instant |
 
-## What is real and what is not
+## Honest limits
 
-Real: the prices, the 3,119 signals, the aggregation, the book and the
-walk-forward. Every number in `decisions.md` was computed from the bars in
-`cache/` on this run.
-
-Not real, and stated as such in the code:
-
-- **Proxies.** Implied vol, fundamentals, news sentiment and on-chain flow are
-  not free. Those 40-odd agents use price-based stand-ins and are flagged.
-- **No costs.** The walk-forward ignores commissions, slippage and taxes.
-- **Survivorship.** The universe is today's liquid names, so the walk-forward is
-  biased upward.
-- **Sample.** Two years of daily bars is a short sample; `bt-06` says so in every
-  decision it takes part in.
-
-The walk-forward result on this run was **50% hit rate and -0.24% mean excess**
-per 21-day period, which is the honest reading of a short, cost-free, biased
-test: no demonstrated edge. It is a sanity check on the plumbing, not a strategy
-to trade.
+- **The walk-forward is not a track record.** 8 rebalances of 21 days, top 3
+  equal-weight, no costs, survivorship-biased universe of today's liquid names.
+  On this run: **hit rate 38%, mean excess -0.98%** per period. That is a
+  negative result and the README says so rather than dressing it up.
+- **Proxies.** About 40 agents are flagged `proxy`: implied vol, fundamentals,
+  news sentiment and on-chain flow are not free, so they use price-based
+  stand-ins. `--verbose` prints the flag.
+- **The model is a small free one.** Its adjustments are small and clamped; the
+  book would look almost the same without it. That is deliberate.
+- **Hacker News is not financial news.** `get_news` returns what the tech
+  community discussed, not a newswire.
 
 ## Tests
 
@@ -115,5 +139,6 @@ to trade.
 python -m unittest discover -s tests -t .
 ```
 
-Covers the indicator maths, agent contract (every agent returns a bounded score
-and a rationale on synthetic data), the allocator, and a full offline run.
+Covers the indicator maths, the 100-agent roster (count, unique names, categories),
+every agent returning a bounded score and a rationale on synthetic data, the
+allocator caps, the tool schemas, and a full offline graph run with a stub model.

@@ -1029,3 +1029,36 @@ def roster_summary() -> Dict[str, int]:
     for spec in SPECS:
         out[spec.category] = out.get(spec.category, 0) + 1
     return out
+
+
+# ---------------------------------------------------------------- the roster
+# The LangGraph rebuild runs exactly 100 agents: 20 categories x 5. The sixth
+# agent of each category (the fastest, noisiest one) is retired, and ten of the
+# survivors also consult the free model, listed in MODEL_AGENTS below.
+RETIRED = {
+    "mom-06", "mr-06", "vol-06", "opt-06", "sa-06", "fac-06", "risk-06", "size-06",
+    "port-06", "exe-06", "evt-06", "sent-06", "mac-06", "cry-06", "cmd-06",
+    "ind-06", "bt-06", "dq-06", "reg-06", "sup-06",
+}
+
+# These agents reason over the numbers with the free model as well as computing
+# them. Everything else is pure code.
+MODEL_AGENTS = {
+    "reg-01",   # trend regime
+    "reg-05",   # drawdown regime
+    "sent-01",  # OBV / flow read
+    "sent-04",  # capitulation
+    "sup-01",   # conviction aggregator
+    "sup-02",   # risk overlay
+    "bt-01",    # deflated Sharpe
+    "ind-01",   # NSE trend filter
+    "mac-01",   # rate sensitivity
+    "evt-01",   # post-gap drift
+}
+
+SPECS = [spec for spec in SPECS if spec.agent_id not in RETIRED]
+BY_ID: Dict[str, AgentSpec] = {spec.agent_id: spec for spec in SPECS}
+
+
+def uses_model(agent_id: str) -> bool:
+    return agent_id in MODEL_AGENTS

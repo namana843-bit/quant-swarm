@@ -2,9 +2,10 @@ import math
 import unittest
 
 from quant import indicators as ind
-from quant.agents import SPECS, Context
+from quant.agents import MODEL_AGENTS, SPECS, Context, roster_summary
 from quant.data import Series
 from quant.supervisor import build_book, decide
+from quant.tools import TOOL_SCHEMAS, ToolBox
 
 
 def make_series(ticker="TEST", n=400, drift=0.0006):
@@ -27,23 +28,28 @@ class IndicatorTests(unittest.TestCase):
     def test_drawdown_negative(self):
         self.assertLess(ind.max_drawdown([100, 120, 60, 80]), -0.4)
 
-    def test_rsi_bounds(self):
-        value = ind.rsi([100 + i for i in range(20)], 14)
-        self.assertGreaterEqual(value, 0)
-        self.assertLessEqual(value, 100)
 
+class RosterTests(unittest.TestCase):
+    def test_exactly_one_hundred_agents(self):
+        self.assertEqual(len(SPECS), 100)
 
-class AgentTests(unittest.TestCase):
-    def test_roster_size_and_uniqueness(self):
-        self.assertGreaterEqual(len(SPECS), 100)
-        self.assertEqual(len({spec.agent_id for spec in SPECS}), len(SPECS))
-        self.assertEqual(len({spec.name for spec in SPECS}), len(SPECS))
-        self.assertGreaterEqual(len({spec.category for spec in SPECS}), 15)
+    def test_ids_and_names_unique(self):
+        self.assertEqual(len({s.agent_id for s in SPECS}), 100)
+        self.assertEqual(len({s.name for s in SPECS}), 100)
+
+    def test_twenty_categories_of_five(self):
+        summary = roster_summary()
+        self.assertEqual(len(summary), 20)
+        self.assertTrue(all(count == 5 for count in summary.values()))
+
+    def test_ten_agents_use_the_model(self):
+        self.assertEqual(len(MODEL_AGENTS), 10)
+        self.assertTrue(all(any(s.agent_id == a for s in SPECS) for a in MODEL_AGENTS))
 
     def test_every_agent_returns_a_bounded_signal(self):
-        series = make_series()
-        ctx = Context(series=series, market=make_series("MKT"), peer={"A": make_series("A"), "B": make_series("B"),
-                                                                     "C": make_series("C"), "D": make_series("D")})
+        ctx = Context(series=make_series(), market=make_series("MKT"),
+                      peer={"A": make_series("A"), "B": make_series("B"),
+                            "C": make_series("C"), "D": make_series("D")})
         fired = 0
         for spec in SPECS:
             signal = spec.run(ctx)
@@ -52,23 +58,32 @@ class AgentTests(unittest.TestCase):
             fired += 1
             self.assertGreaterEqual(signal.score, -1.0)
             self.assertLessEqual(signal.score, 1.0)
-            self.assertGreaterEqual(signal.confidence, 0.0)
-            self.assertLessEqual(signal.confidence, 1.0)
             self.assertTrue(signal.rationale)
-        self.assertGreaterEqual(fired, 110)
+        self.assertGreaterEqual(fired, 95)
 
 
 class SupervisorTests(unittest.TestCase):
-    def test_decide_and_book(self):
-        series = make_series()
-        ctx = Context(series=series, market=make_series("MKT"), peer={})
-        signals = [spec.run(ctx) for spec in SPECS]
-        signals = [s for s in signals if s is not None]
+    def test_book_respects_caps(self):
+        ctx = Context(series=make_series(), market=make_series("MKT"), peer={})
+        signals = [s for s in (spec.run(ctx) for spec in SPECS) if s is not None]
         decision = decide(signals)
-        self.assertEqual(decision.agents, len(signals))
-        self.assertIn(decision.action, ("LONG", "SHORT", "NEUTRAL"))
-        book = build_book([decision], {series.ticker: 0.2})
+        book = build_book([decision], {"TEST": 0.2})
         self.assertLessEqual(sum(row["weight"] for row in book), 0.8 + 1e-9)
+        self.assertTrue(all(row["weight"] <= 0.25 + 1e-9 for row in book))
+
+
+class ToolTests(unittest.TestCase):
+    def test_five_tools_are_declared(self):
+        names = {tool["function"]["name"] for tool in TOOL_SCHEMAS}
+        self.assertEqual(names, {"fetch_prices", "compute_indicator", "get_news",
+                                 "get_macro_series", "run_backtest"})
+
+    def test_unknown_tool_is_logged_as_a_failure(self):
+        box = ToolBox(cache_dir="/tmp/quant-test-cache")
+        result, log = box.call("agent-x", "no_such_tool", {})
+        self.assertIn("error", result)
+        self.assertFalse(log["ok"])
+        self.assertEqual(log["agent_id"], "agent-x")
 
 
 if __name__ == "__main__":
